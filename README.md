@@ -163,11 +163,56 @@ that was sitting next to them in the archive.
 
 ### B. Mail server: call it at SMTP time
 
-Anything that can make an HTTP request during `DATA` can use it. The filter works
-per message part: send each decoded attachment, collect verdicts, decide.
+Two supported shapes: Stalwart's MTA hooks (shipped, HTTP + JSON) and a milter of
+your own (the protocol is not shipped).
 
-**Stalwart** (the stack this was written for): define an `MtaMilter` and point it
-at a small milter of your own, which calls mailxrayd:
+#### B1. Stalwart MTA hooks: `POST /mta-hook` (shipped)
+
+Stalwart posts the whole message to the daemon at `DATA` and the daemon answers
+with a decision, so nothing extra sits in the mail path:
+
+```
+Settings > MTA > Filters > MTA Hooks > new
+  url    = http://127.0.0.1:8377/mta-hook
+  stages = data only
+  timeout = 8000
+  tempFailOnError = false        # a dead filter is skipped, not a mail outage
+```
+
+What the endpoint does with the message:
+
+| Worst attachment verdict | Answer | Effect |
+|---|---|---|
+| `blocked` | `reject`, 550 5.7.1, the offending parts in the reply | the SMTP transaction is refused |
+| `suspicious` or `partial` | `quarantine` | delivered with `X-Quarantine: true` |
+| `clean`, no attachments | `accept` | delivered |
+
+Every inspected message also gets `X-Mailxray-Verdict`, `X-Mailxray-Attachments`
+and `X-Mailxray-Report` (the blake3 hashes under which the reports are cached,
+which is what the webmail later fetches with `GET /report/{hash}`). One report
+line per message goes to stderr and therefore to the journal:
+
+```
+mailxrayd: mta-hook queue=1d6f4a2b3c from=someone@example.com attachments=2 verdict=Suspicious action=quarantine
+```
+
+`MAILXRAY_MTA_ACTION=quarantine` turns the blocked case into `quarantine` as well,
+for operators who would rather mark than refuse. Default is `reject`.
+
+Two rules that matter at this stage:
+
+- **Inspect the decoded part**, not the wire form, so the hash you store is the
+  same one the webmail will compute later. The endpoint does that, and caches
+  each report by content hash.
+- **Decide what a dead filter means** before enabling it. `tempFailOnError = true`
+  answers 451 for every message while mailxrayd is down (nothing arrives
+  uninspected); `false` skips the hook and delivers (mail keeps flowing). Pick one
+  and monitor `/health`.
+
+#### B2. A milter of your own (not shipped)
+
+**Stalwart:** define an `MtaMilter`, point it at your milter, and have the milter
+call mailxrayd's `/inspect`:
 
 ```
 Settings > MTA > Filters > Milters > new
@@ -197,13 +242,6 @@ for part in message.attachments() {
     }
 }
 ```
-
-Two rules that matter at this stage:
-
-- **Fail closed.** If mailxrayd is unreachable, return `451` (a temporary
-  failure) rather than delivering uninspected mail.
-- **Inspect the decoded part**, not the wire form, so the hash you store is the
-  same one the webmail will compute later.
 
 ### C. Embed the library
 
@@ -260,6 +298,14 @@ Body: the archive bytes the caller already has. Extracts **one** member.
 
 ZIP is extracted in-process; RAR and 7z go through 7-Zip inside the sandbox. The
 daemon stores no archives, the caller supplies the bytes.
+
+### `POST /mta-hook`
+
+The Stalwart MTA-hook protocol: the request body is the MTA's JSON (headers as
+pairs, body in `contents`), the answer is `{"action": "accept" | "quarantine" |
+"reject", "modifications": [...]}`. Covered in
+[B1](#b1-stalwart-mta-hooks-post-mta-hook-shipped); the report cache is filled the
+same way as `/inspect`, so the webmail can fetch those reports by hash.
 
 ### `GET /report/{blake3}`
 

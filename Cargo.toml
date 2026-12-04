@@ -18,6 +18,7 @@ flate2 = "1"
 lopdf = "0.47"
 cfb = "0.16"
 thiserror = "2"
+mailparse = "0.15"
 
 [profile.release]
 opt-level = 3

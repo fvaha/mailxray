@@ -6,6 +6,7 @@
 //!   POST /inspect?name=<filename>          body = attachment bytes, returns a report
 //!   POST /entry?path=<member>              body = archive bytes, returns one member
 //!   GET  /report/{blake3}                  cached report
+//!   POST /mta-hook                         SMTP-time filter (Stalwart MTA hooks)
 //!   GET  /health
 //!
 //! The daemon never fetches mail, never holds credentials and never renders.
@@ -13,6 +14,7 @@
 //! 1 sandbox; everything else is parsed in-process by memory-safe Rust.
 
 mod listers;
+mod mta_hook;
 mod sandbox;
 
 use std::net::SocketAddr;
@@ -38,6 +40,9 @@ struct App {
     policy: mailxray_core::Policy,
     store: PathBuf,
     runner: sandbox::Runner,
+    /// What to do with a message whose attachment is blocked: refuse it at SMTP
+    /// time (default) or accept it marked as quarantined.
+    mta_action: mta_hook::MtaAction,
 }
 
 #[derive(Deserialize)]
@@ -71,12 +76,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         policy: mailxray_core::Policy::default(),
         store,
         runner,
+        mta_action: mta_hook::MtaAction::from_env(),
     });
 
     let router = Router::new()
         .route("/inspect", post(inspect))
         .route("/entry", post(entry))
         .route("/report/{hash}", get(report))
+        .route("/mta-hook", post(mta_hook::handle))
         .route("/health", get(health))
         // Attachments are capped at 50 MB; anything larger is a policy problem,
         // not something to parse.
@@ -126,7 +133,7 @@ async fn inspect(
 
 /// List RAR/7z/bzip2/xz/zstd with 7-Zip when core recognised but could not open
 /// them, and fold the result (including a blocked member) back into the report.
-async fn enrich(app: &App, bytes: &[u8], report: &mut mailxray_core::Report) {
+pub(crate) async fn enrich(app: &App, bytes: &[u8], report: &mut mailxray_core::Report) {
     let needs_listing = matches!(
         &report.details,
         Details::Archive(a) if !a.listed && a.format != "gzip" && a.format != "zip"
