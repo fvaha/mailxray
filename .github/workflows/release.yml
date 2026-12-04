@@ -1,0 +1,51 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  static:
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            cc: musl-gcc
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            cc: aarch64-linux-musl-gcc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+
+      - name: Build mailxrayd (static musl)
+        run: |
+          target="${{ matrix.target }}"
+          export "CC_${target//-/_}=${{ matrix.cc }}"
+          export "AR_${target//-/_}=ar"
+          cargo build --release -p mailxrayd --target "$target"
+          install -m 0755 "target/$target/release/mailxrayd" "mailxrayd-linux-${{ matrix.arch }}"
+          sha256sum "mailxrayd-linux-${{ matrix.arch }}" > "mailxrayd-linux-${{ matrix.arch }}.sha256"
+          ls -lh "mailxrayd-linux-${{ matrix.arch }}"
+
+      - uses: softprops/action-gh-release@v2
+        if: startsWith(github.ref, 'refs/tags/')
+        with:
+          files: |
+            mailxrayd-linux-${{ matrix.arch }}
+            mailxrayd-linux-${{ matrix.arch }}.sha256
