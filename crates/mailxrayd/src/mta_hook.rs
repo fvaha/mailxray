@@ -316,10 +316,13 @@ fn decision(app: &App, summary: &Summary) -> HookResponse {
         .collect::<Vec<_>>()
         .join("; ");
 
-    if verdict == Verdict::Blocked && app.mta_action == MtaAction::Reject {
-        return HookResponse::reject(format!(
-            "Attachment refused by mailxray: {detail}"
-        ));
+    // Policy: only a fully clean attachment rides along. Blocked, suspicious and
+    // partial (recognised but not fully inspected) are refused at SMTP time when
+    // the action is reject, which is the default; MAILXRAY_MTA_ACTION=quarantine
+    // delivers them marked instead.
+    let not_cleared = !matches!(verdict, Verdict::Clean);
+    if not_cleared && app.mta_action == MtaAction::Reject {
+        return HookResponse::reject(format!("Attachment refused by mailxray: {detail}"));
     }
 
     modifications.push(Modification::AddHeader {
