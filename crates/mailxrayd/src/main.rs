@@ -6,6 +6,7 @@
 //!   POST /inspect?name=<filename>          body = attachment bytes, returns a report
 //!   POST /entry?path=<member>              body = archive bytes, returns one member
 //!   GET  /report/{blake3}                  cached report
+//!   GET  /blocked?limit=N                  recent refusals (no attachment bytes)
 //!   POST /mta-hook                         SMTP-time filter (Stalwart MTA hooks)
 //!   GET  /health
 //!
@@ -13,6 +14,7 @@
 //! External tools (7-Zip for RAR/7z listing and extraction) run inside the tier
 //! 1 sandbox; everything else is parsed in-process by memory-safe Rust.
 
+mod blocked;
 mod listers;
 mod mta_hook;
 mod sandbox;
@@ -84,6 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/entry", post(entry))
         .route("/report/{hash}", get(report))
         .route("/mta-hook", post(mta_hook::handle))
+        .route("/blocked", get(blocked_list))
         .route("/health", get(health))
         // Attachments are capped at 50 MB; anything larger is a policy problem,
         // not something to parse.
@@ -93,6 +96,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, router).await?;
     Ok(())
+}
+
+/// Recent refusals, newest first. The webmail proxies this so a recipient can see
+/// that a message was refused, and why, without any attachment being stored.
+async fn blocked_list(
+    State(app): State<Arc<App>>,
+    Query(q): Query<BlockedQuery>,
+) -> impl IntoResponse {
+    let entries = blocked::recent(&app.store, q.limit.unwrap_or(50));
+    Json(serde_json::json!({ "blocked": entries }))
+}
+
+#[derive(Deserialize)]
+struct BlockedQuery {
+    limit: Option<usize>,
 }
 
 async fn health(State(app): State<Arc<App>>) -> impl IntoResponse {

@@ -742,7 +742,7 @@ dependencies = [
 
 [[package]]
 name = "mailxray-core"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "blake3",
  "cfb",
@@ -757,7 +757,7 @@ dependencies = [
 
 [[package]]
 name = "mailxrayd"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "axum",
  "mailparse",

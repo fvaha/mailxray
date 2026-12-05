@@ -25,7 +25,7 @@ use axum::{
 use mailxray_core::Verdict;
 use serde::{Deserialize, Serialize};
 
-use crate::{App, enrich};
+use crate::{App, blocked, enrich};
 
 /// Inspect at most this many attachments per message. A message with more
 /// parts than this is reported, not silently accepted as clean.
@@ -108,6 +108,8 @@ struct Summary {
     blocked: Vec<String>,
     suspicious: Vec<String>,
     reports: Vec<String>,
+    /// (attachment name, reason codes) for everything that did not come out clean.
+    findings: Vec<(String, Vec<String>)>,
     partial: bool,
 }
 
@@ -136,12 +138,12 @@ pub async fn handle(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Res
         }
     };
 
-    let Some(message) = req.message else {
+    let Some(message) = req.message.as_ref() else {
         // Every stage except DATA carries no message.
         return Json(HookResponse::accept(Vec::new())).into_response();
     };
 
-    let summary = scan(&app, &message).await;
+    let summary = scan(&app, message).await;
     let decision = decision(&app, &summary);
     // One line per inspected message: the queue id and sender are what an
     // operator needs to find it again in the MTA log.
@@ -165,7 +167,65 @@ pub async fn handle(State(app): State<Arc<App>>, body: axum::body::Bytes) -> Res
         summary.verdict(),
         decision.action
     );
+    if decision.action == "reject" {
+        record_refusal(&app, &req, &summary, queue, from);
+    }
     Json(decision).into_response()
+}
+
+/// Keep one line per refusal, without the attachment bytes, so the webmail can
+/// tell the recipient that a message was refused and why. A ledger write never
+/// changes the SMTP decision.
+fn record_refusal(
+    app: &App,
+    req: &HookRequest,
+    summary: &Summary,
+    queue: &str,
+    from: &str,
+) {
+    let to: Vec<String> = req
+        .envelope
+        .as_ref()
+        .and_then(|e| e.get("to"))
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|r| r.get("address").and_then(|x| x.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let subject = req
+        .message
+        .as_ref()
+        .and_then(|m| {
+            m.headers
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case("Subject"))
+                .map(|(_, v)| v.trim().to_string())
+        })
+        .unwrap_or_default();
+    let entry = blocked::Blocked {
+        at_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+        queue: queue.to_string(),
+        from: from.to_string(),
+        to,
+        subject,
+        verdict: verdict_name(summary.verdict()).to_string(),
+        attachments: summary
+            .findings
+            .iter()
+            .map(|(name, codes)| blocked::BlockedAttachment {
+                name: name.clone(),
+                codes: codes.clone(),
+            })
+            .collect(),
+    };
+    if let Err(e) = blocked::record(&app.store, &entry) {
+        eprintln!("mailxrayd: could not write the refusal ledger: {e}");
+    }
 }
 
 async fn scan(app: &App, message: &Message) -> Summary {
@@ -189,6 +249,10 @@ async fn scan(app: &App, message: &Message) -> Summary {
         enrich(app, &bytes, &mut report).await;
         summary.reports.push(report.hash.clone());
         let label = format!("{name} ({})", report.real_type);
+        if report.verdict != Verdict::Clean {
+            let codes = report.reasons.iter().map(|r| r.code.clone()).collect();
+            summary.findings.push((name.clone(), codes));
+        }
         match report.verdict {
             Verdict::Blocked => summary.blocked.push(label),
             Verdict::Suspicious => summary.suspicious.push(label),
